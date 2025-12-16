@@ -269,8 +269,9 @@ impl System {
                             })
                             .collect();
 
-                        // Use "Die" when the Die level is flattened, "CCX" when Dies are shown.
-                        let level_name = if show_die { "CCX" } else { "Die" };
+                        // Use "CCX" when showing individual complexes.
+                        // Show "Die" label only when we're actually displaying separate dies.
+                        let level_name = "CCX";
 
                         out.push_str(&format!(
                             "{}{}{} {}: {}\n",

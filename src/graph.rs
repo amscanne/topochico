@@ -1,16 +1,19 @@
 //! Graph-based topology solver.
 //!
-//! This module takes observed pairwise distances between logical cores and
-//! builds a topology hierarchy bottom-up by detecting significant clusters.
+//! Discovers CPU topology by analyzing cache coherence distances and
+//! hyperthread contention patterns. Uses distance threshold clustering
+//! to identify CCXs and stride pattern matching for hyperthread pairing.
 
 use std::collections::BTreeSet;
 
 use crate::info::{CoreComplex, Die, LogicalCore, NumaNode, Package, PhysicalCore, System};
+use crate::probe::ProbeData;
 use crate::Result;
 
-/// A matrix of pairwise distances between logical cores.
+/// Pairwise distance matrix between logical cores.
 ///
-/// Distances should be normalized (e.g., 0.0 = same core, 1.0 = max distance).
+/// Distances are normalized 0.0-1.0 where 0.0 indicates same-core
+/// proximity and 1.0 indicates maximum distance.
 #[derive(Debug, Clone)]
 pub struct DistanceMatrix {
     /// CPU IDs in order.
@@ -42,7 +45,7 @@ impl DistanceMatrix {
         Some(self.distances[i * n + j])
     }
 
-    /// Set the distance between two CPUs (symmetric).
+    /// Set the distance between two CPUs symmetrically.
     pub fn set(&mut self, cpu_a: u32, cpu_b: u32, distance: f64) {
         if let (Some(i), Some(j)) = (self.cpu_index(cpu_a), self.cpu_index(cpu_b)) {
             let n = self.cpu_ids.len();
@@ -50,51 +53,19 @@ impl DistanceMatrix {
             self.distances[j * n + i] = distance;
         }
     }
-
-    /// Get all distances from a set of CPUs to another set of CPUs (cross product).
-    fn cross_distances(&self, set_a: &BTreeSet<u32>, set_b: &BTreeSet<u32>) -> Vec<f64> {
-        let mut dists = Vec::new();
-        for &a in set_a {
-            for &b in set_b {
-                if a != b {
-                    if let Some(d) = self.get(a, b) {
-                        dists.push(d);
-                    }
-                }
-            }
-        }
-        dists
-    }
-
-    /// Get distances from a CPU to all CPUs in a set.
-    fn distances_to_set(&self, cpu: u32, set: &BTreeSet<u32>) -> Vec<f64> {
-        set.iter()
-            .filter(|&&other| other != cpu)
-            .filter_map(|&other| self.get(cpu, other))
-            .collect()
-    }
-
-    /// Get distances from a CPU to all CPUs NOT in a set.
-    fn distances_to_others(&self, cpu: u32, exclude: &BTreeSet<u32>) -> Vec<f64> {
-        self.cpu_ids
-            .iter()
-            .filter(|&&other| other != cpu && !exclude.contains(&other))
-            .filter_map(|&other| self.get(cpu, other))
-            .collect()
-    }
 }
 
 /// Configuration for the topology solver.
 #[derive(Debug, Clone)]
 pub struct SolverConfig {
-    /// Number of threads per physical core (1 = no hyperthreading, 2 = SMT2, etc.).
+    /// Number of threads per physical core (1 = no HT, 2 = SMT2).
     pub threads_per_core: usize,
-    /// Confidence level for statistical significance (default: 0.99 for 99% confidence).
+    /// Confidence level for statistical significance (unused in current algorithm).
     pub confidence_level: f64,
 }
 
 impl SolverConfig {
-    /// Returns true if hyperthreading is present.
+    /// Returns true if hyperthreading is configured.
     pub fn has_hyperthreading(&self) -> bool {
         self.threads_per_core > 1
     }
@@ -109,286 +80,461 @@ impl Default for SolverConfig {
     }
 }
 
-/// Compute mean of a slice.
-fn mean(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.iter().sum::<f64>() / values.len() as f64
+/// Check if a CPU ID is a ghost (placeholder for alignment).
+pub fn is_ghost_cpu(cpu_id: u32) -> bool {
+    cpu_id >= u32::MAX - 10000
 }
 
-/// Compute variance of a slice.
-fn variance(values: &[f64]) -> f64 {
-    if values.len() < 2 {
-        return 0.0;
+/// Find the next power of two >= n.
+fn next_power_of_two(n: usize) -> usize {
+    if n == 0 {
+        return 1;
     }
-    let m = mean(values);
-    let sum_sq: f64 = values.iter().map(|&x| (x - m) * (x - m)).sum();
-    sum_sq / (values.len() - 1) as f64
+    let mut p = 1;
+    while p < n {
+        p *= 2;
+    }
+    p
 }
 
-/// Perform Welch's t-test to compare two samples.
-/// Returns true if sample_a is significantly LESS than sample_b at the given confidence level.
-fn is_significantly_less(sample_a: &[f64], sample_b: &[f64], confidence: f64) -> bool {
-    if sample_a.is_empty() || sample_b.is_empty() {
-        return false;
-    }
-
-    let mean_a = mean(sample_a);
-    let mean_b = mean(sample_b);
-
-    // If mean_a >= mean_b, it's definitely not significantly less.
-    if mean_a >= mean_b {
-        return false;
-    }
-
-    let var_a = variance(sample_a);
-    let var_b = variance(sample_b);
-    let n_a = sample_a.len() as f64;
-    let n_b = sample_b.len() as f64;
-
-    // Welch's t-statistic.
-    let se = (var_a / n_a + var_b / n_b).sqrt();
-    if se < 1e-10 {
-        // Very small SE means very tight distributions; if means differ, it's significant.
-        return mean_a < mean_b;
-    }
-
-    let t = (mean_a - mean_b) / se;
-
-    // Welch-Satterthwaite degrees of freedom.
-    let num = (var_a / n_a + var_b / n_b).powi(2);
-    let denom = (var_a / n_a).powi(2) / (n_a - 1.0) + (var_b / n_b).powi(2) / (n_b - 1.0);
-    let df = if denom > 1e-10 { num / denom } else { 1.0 };
-
-    // Approximate critical t-value for one-tailed test.
-    // For high confidence (0.99) and reasonable df, t_crit is around 2.3-2.6.
-    // Using a simple approximation for the inverse t-distribution.
-    let t_crit = approximate_t_critical(confidence, df);
-
-    // One-tailed test: t should be significantly negative (mean_a < mean_b).
-    t < -t_crit
-}
-
-/// Approximate the critical t-value for a one-tailed test.
-/// This is a rough approximation suitable for df > 2.
-fn approximate_t_critical(confidence: f64, df: f64) -> f64 {
-    // For 99% confidence, one-tailed, we need the 0.99 quantile.
-    // Using approximation based on normal distribution for large df.
-    let alpha = 1.0 - confidence;
-
-    // Approximate inverse normal for common alpha values.
-    let z = if alpha <= 0.001 {
-        3.09
-    } else if alpha <= 0.01 {
-        2.33
-    } else if alpha <= 0.05 {
-        1.645
-    } else {
-        1.28
-    };
-
-    // Adjust for t-distribution (heavier tails for small df).
-    if df > 30.0 {
-        z
-    } else {
-        z * (1.0 + 1.0 / (4.0 * df))
-    }
-}
-
-/// Cluster items bottom-up using statistical significance testing.
+/// Find the distance threshold that separates close (same CCX) from far (different CCX).
 ///
-/// For each unclustered item, check if adding it to an existing cluster
-/// results in statistically significantly lower within-cluster distances
-/// compared to distances to items outside the cluster.
-fn cluster_with_significance(
-    items: &[BTreeSet<u32>],
-    distances: &DistanceMatrix,
-    config: &SolverConfig,
-) -> Vec<Vec<BTreeSet<u32>>> {
-    if items.is_empty() {
-        return vec![];
+/// Identifies the largest gap in the sorted distance distribution,
+/// which typically represents the CCX boundary.
+fn find_distance_threshold(distances: &DistanceMatrix) -> f64 {
+    let n = distances.cpu_ids.len();
+    let mut all_dists = Vec::new();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            all_dists.push(distances.distances[i * n + j]);
+        }
     }
 
-    if items.len() == 1 {
-        return vec![items.to_vec()];
+    if all_dists.is_empty() {
+        return 0.5;
     }
 
-    let mut clusters: Vec<Vec<BTreeSet<u32>>> = Vec::new();
-    let mut unclustered: Vec<BTreeSet<u32>> = items.to_vec();
+    all_dists.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
-    while !unclustered.is_empty() {
-        let item = unclustered.remove(0);
+    let mut max_gap = 0.0;
+    let mut threshold = 0.5;
 
-        // Find the best existing cluster for this item.
-        let mut best_cluster_idx: Option<usize> = None;
-        let mut best_significance = false;
+    for i in 0..(all_dists.len() - 1) {
+        let gap = all_dists[i + 1] - all_dists[i];
+        if gap > max_gap {
+            max_gap = gap;
+            threshold = (all_dists[i] + all_dists[i + 1]) / 2.0;
+        }
+    }
 
-        for (idx, cluster) in clusters.iter().enumerate() {
-            // Compute distances from item to this cluster.
-            let cluster_cpus: BTreeSet<u32> =
-                cluster.iter().flat_map(|s| s.iter().copied()).collect();
-            let item_cpus: BTreeSet<u32> = item.iter().copied().collect();
+    threshold
+}
 
-            let dists_to_cluster = distances.cross_distances(&item_cpus, &cluster_cpus);
+/// Cluster CPUs into CCX groups where all members are within the distance threshold.
+fn cluster_into_ccxs(distances: &DistanceMatrix, threshold: f64) -> Vec<BTreeSet<u32>> {
+    let n = distances.cpu_ids.len();
+    let mut clusters: Vec<BTreeSet<u32>> = Vec::new();
+    let mut assigned: BTreeSet<u32> = BTreeSet::new();
 
-            // Compute distances from item to everything else (not in this cluster).
-            let mut other_cpus: BTreeSet<u32> = BTreeSet::new();
-            for other_cluster in clusters.iter().enumerate().filter(|(i, _)| *i != idx) {
-                for s in other_cluster.1 {
-                    other_cpus.extend(s.iter().copied());
+    for i in 0..n {
+        let cpu = distances.cpu_ids[i];
+        if assigned.contains(&cpu) {
+            continue;
+        }
+
+        let mut cluster = BTreeSet::new();
+        cluster.insert(cpu);
+        assigned.insert(cpu);
+
+        // Add all CPUs that are close to every member of the cluster.
+        for j in 0..n {
+            let other = distances.cpu_ids[j];
+            if assigned.contains(&other) {
+                continue;
+            }
+
+            let mut all_close = true;
+            for &member in &cluster {
+                if let Some(dist) = distances.get(other, member) {
+                    if dist >= threshold {
+                        all_close = false;
+                        break;
+                    }
                 }
             }
-            for other_item in &unclustered {
-                other_cpus.extend(other_item.iter().copied());
-            }
 
-            if other_cpus.is_empty() {
-                // No other items to compare against; accept into cluster.
-                best_cluster_idx = Some(idx);
-                best_significance = true;
-                break;
-            }
-
-            let dists_to_others = distances.cross_distances(&item_cpus, &other_cpus);
-
-            // Test if distances to cluster are significantly less than to others.
-            if is_significantly_less(&dists_to_cluster, &dists_to_others, config.confidence_level) {
-                best_cluster_idx = Some(idx);
-                best_significance = true;
-                break;
+            if all_close {
+                cluster.insert(other);
+                assigned.insert(other);
             }
         }
 
-        if best_significance {
-            // Add to existing cluster.
-            if let Some(idx) = best_cluster_idx {
-                clusters[idx].push(item);
-            }
-        } else {
-            // Start a new cluster.
-            clusters.push(vec![item]);
-        }
+        clusters.push(cluster);
     }
 
     clusters
 }
 
-/// Detect hyperthread pairs using statistical significance.
+/// Normalize all CCXs to the same power-of-two size by adding ghost CPUs.
 ///
-/// For each CPU, test if its distances to one other CPU are significantly
-/// lower than distances to all other CPUs.
-fn detect_hyperthread_pairs(
-    distances: &DistanceMatrix,
-    config: &SolverConfig,
-) -> Vec<BTreeSet<u32>> {
-    let cpu_ids = &distances.cpu_ids;
-
-    if !config.has_hyperthreading() || cpu_ids.len() < 2 {
-        return cpu_ids.iter().map(|&id| [id].into_iter().collect()).collect();
+/// Ghost CPUs (ID >= u32::MAX - 10000) are placeholders used to satisfy
+/// size constraints and are filtered out before final topology construction.
+fn normalize_ccx_sizes(ccx_groups: &mut Vec<BTreeSet<u32>>) {
+    if ccx_groups.is_empty() {
+        return;
     }
 
-    let mut paired: BTreeSet<u32> = BTreeSet::new();
-    let mut pairs: Vec<BTreeSet<u32>> = Vec::new();
+    let max_size = ccx_groups.iter().map(|ccx| ccx.len()).max().unwrap_or(0);
+    let target_size = next_power_of_two(max_size);
 
-    // For each CPU, find if it has a statistically significant closest neighbor.
-    for &cpu in cpu_ids {
-        if paired.contains(&cpu) {
+    eprintln!("Normalizing all CCXs to size {} (power-of-two)", target_size);
+
+    let mut ghost_id = u32::MAX;
+
+    for ccx in ccx_groups.iter_mut() {
+        while ccx.len() < target_size {
+            ccx.insert(ghost_id);
+            ghost_id -= 1;
+        }
+    }
+}
+
+/// Check if hyperthread pairing was successful across all CCXs.
+///
+/// Returns true if at least 75% of real CPUs were successfully paired.
+fn is_hyperthread_pairing_successful(
+    ccx_with_cores: &[Vec<BTreeSet<u32>>],
+    _total_real_cpus: usize,
+) -> bool {
+    let mut paired_count = 0;
+    let mut total_count = 0;
+
+    for ccx in ccx_with_cores {
+        for core in ccx {
+            let real_cpus: Vec<u32> = core.iter().copied().filter(|&id| !is_ghost_cpu(id)).collect();
+            total_count += real_cpus.len();
+            if real_cpus.len() == 2 {
+                paired_count += 2;
+            }
+        }
+    }
+
+    if total_count == 0 {
+        return false;
+    }
+
+    let success_rate = paired_count as f64 / total_count as f64;
+    eprintln!("Hyperthread pairing success rate: {:.1}% ({}/{})",
+              success_rate * 100.0, paired_count, total_count);
+
+    success_rate >= 0.75
+}
+
+/// Detect the most common stride pattern from existing hyperthread pairs.
+///
+/// Returns Some(stride) if at least 30% of pairs follow the pattern (N, N+stride).
+fn detect_stranding_pattern(ccxs: &[Vec<BTreeSet<u32>>]) -> Option<u32> {
+    let mut stride_counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+
+    for ccx in ccxs {
+        for core in ccx {
+            let real_cpus: Vec<u32> = core.iter().copied().filter(|&id| !is_ghost_cpu(id)).collect();
+
+            if real_cpus.len() == 2 {
+                let mut ids = real_cpus;
+                ids.sort();
+                let stride = ids[1] - ids[0];
+                *stride_counts.entry(stride).or_insert(0) += 1;
+            }
+        }
+    }
+
+    if stride_counts.is_empty() {
+        return None;
+    }
+
+    let (&most_common_stride, &count) = stride_counts.iter().max_by_key(|(_, c)| *c)?;
+
+    let total_pairs: usize = ccxs.iter().map(|ccx| {
+        ccx.iter().filter(|c| {
+            let real_cpus: Vec<u32> = c.iter().copied().filter(|&id| !is_ghost_cpu(id)).collect();
+            real_cpus.len() == 2
+        }).count()
+    }).sum();
+
+    eprintln!("  Stride {} appears in {}/{} pairs", most_common_stride, count, total_pairs);
+
+    if total_pairs == 0 {
+        return detect_stride_from_all_cpus(ccxs);
+    }
+
+    // Accept stride if it appears in at least 30% of pairs.
+    if count * 10 >= total_pairs * 3 {
+        Some(most_common_stride)
+    } else {
+        None
+    }
+}
+
+/// Detect stride by analyzing all CPUs, testing common stride values.
+///
+/// Used as fallback when no pairs were formed by initial matching.
+/// Tests strides 1, 2, 4, 8, 16, 32, 64, 128 and returns the first
+/// that can pair at least 50% of CPUs.
+fn detect_stride_from_all_cpus(ccxs: &[Vec<BTreeSet<u32>>]) -> Option<u32> {
+    let mut all_cpus: Vec<u32> = ccxs
+        .iter()
+        .flat_map(|ccx| ccx.iter().flat_map(|core| core.iter().copied()))
+        .filter(|&id| !is_ghost_cpu(id))
+        .collect();
+    all_cpus.sort();
+    all_cpus.dedup();
+
+    if all_cpus.len() < 2 {
+        return None;
+    }
+
+    let common_strides = [1, 2, 4, 8, 16, 32, 64, 128];
+
+    for &stride in &common_strides {
+        let mut pair_count = 0;
+        let mut used = std::collections::HashSet::new();
+
+        for &cpu in &all_cpus {
+            if used.contains(&cpu) {
+                continue;
+            }
+
+            let partner = cpu + stride;
+            if all_cpus.contains(&partner) && !used.contains(&partner) {
+                pair_count += 1;
+                used.insert(cpu);
+                used.insert(partner);
+            }
+        }
+
+        // Accept if we can pair at least 50% of CPUs with this stride.
+        if pair_count * 2 >= all_cpus.len() / 2 {
+            eprintln!("  Detected stride {} from CPU analysis ({} pairs possible)", stride, pair_count);
+            return Some(stride);
+        }
+    }
+
+    None
+}
+
+/// Re-pair all CPUs in each CCX according to the detected stride pattern.
+///
+/// Unconditionally pairs CPUs by the stride pattern without validating slowdown.
+/// The pattern detection already validated that this stride is correct for most pairs.
+fn apply_stranding_pattern(
+    ccxs: &mut [Vec<BTreeSet<u32>>],
+    stride: u32,
+    _slowdowns: &Option<Vec<f64>>,
+    _cpu_index_map: &std::collections::HashMap<u32, usize>,
+    _n: usize,
+) {
+    for ccx in ccxs.iter_mut() {
+        let mut all_cpus: Vec<u32> = ccx
+            .iter()
+            .flat_map(|core| core.iter().copied())
+            .filter(|&id| !is_ghost_cpu(id))
+            .collect();
+        all_cpus.sort();
+
+        if all_cpus.len() < 2 {
             continue;
         }
 
-        // Find the closest other CPU.
-        let mut best_partner: Option<u32> = None;
-        let mut best_dist = f64::MAX;
+        let mut new_cores: Vec<BTreeSet<u32>> = Vec::new();
+        let mut used: BTreeSet<u32> = BTreeSet::new();
 
-        for &other in cpu_ids {
-            if other == cpu || paired.contains(&other) {
+        for &cpu_a in &all_cpus {
+            if used.contains(&cpu_a) {
                 continue;
             }
-            if let Some(d) = distances.get(cpu, other) {
-                if d < best_dist {
-                    best_dist = d;
-                    best_partner = Some(other);
-                }
+
+            let cpu_b = cpu_a + stride;
+
+            // Trust the pattern unconditionally - pair if partner exists.
+            if all_cpus.contains(&cpu_b) && !used.contains(&cpu_b) {
+                let mut pair = BTreeSet::new();
+                pair.insert(cpu_a);
+                pair.insert(cpu_b);
+                new_cores.push(pair);
+                used.insert(cpu_a);
+                used.insert(cpu_b);
+                continue;
             }
+
+            // CPU has no partner following the pattern - create solo core.
+            let mut solo = BTreeSet::new();
+            solo.insert(cpu_a);
+            new_cores.push(solo);
+            used.insert(cpu_a);
         }
 
-        if let Some(partner) = best_partner {
-            // Test statistical significance.
-            let partner_set: BTreeSet<u32> = [partner].into_iter().collect();
-            let dists_to_partner = distances.distances_to_set(cpu, &partner_set);
-            let dists_to_others = distances.distances_to_others(cpu, &partner_set);
+        *ccx = new_cores;
+    }
+}
 
-            // Also check from partner's perspective.
-            let cpu_set: BTreeSet<u32> = [cpu].into_iter().collect();
-            let partner_dists_to_cpu = distances.distances_to_set(partner, &cpu_set);
-            let partner_dists_to_others = distances.distances_to_others(partner, &cpu_set);
+/// Perform k-means clustering (k=2) on slowdown data to separate
+/// high-interference pairs (likely hyperthreads) from low-interference pairs.
+fn kmeans_hyperthread_clustering(
+    cpus: &BTreeSet<u32>,
+    slowdowns: &Option<Vec<f64>>,
+    cpu_index_map: &std::collections::HashMap<u32, usize>,
+    n: usize,
+) -> (Vec<(u32, u32, f64)>, Vec<(u32, u32, f64)>) {
+    let slowdowns = match slowdowns {
+        Some(s) => s,
+        None => return (Vec::new(), Vec::new()),
+    };
 
-            let cpu_thinks_close =
-                is_significantly_less(&dists_to_partner, &dists_to_others, config.confidence_level);
-            let partner_thinks_close = is_significantly_less(
-                &partner_dists_to_cpu,
-                &partner_dists_to_others,
-                config.confidence_level,
-            );
+    let mut pairs: Vec<(u32, u32, f64)> = Vec::new();
 
-            if cpu_thinks_close && partner_thinks_close {
-                let mut pair = BTreeSet::new();
-                pair.insert(cpu);
-                pair.insert(partner);
-                pairs.push(pair);
-                paired.insert(cpu);
-                paired.insert(partner);
+    for &cpu_a in cpus {
+        for &cpu_b in cpus {
+            if cpu_a >= cpu_b {
+                continue;
+            }
+
+            if let (Some(&i), Some(&j)) = (cpu_index_map.get(&cpu_a), cpu_index_map.get(&cpu_b)) {
+                let slowdown = slowdowns[i * n + j];
+                if slowdown > 0.0 {
+                    pairs.push((cpu_a, cpu_b, slowdown));
+                }
             }
         }
     }
 
-    // Remaining CPUs are solo.
-    for &cpu in cpu_ids {
-        if !paired.contains(&cpu) {
-            pairs.push([cpu].into_iter().collect());
+    if pairs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    pairs.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+    let mid = pairs.len() / 2;
+
+    let high_interference = pairs[mid..].to_vec();
+    let low_interference = pairs[..mid].to_vec();
+
+    (high_interference, low_interference)
+}
+
+/// Match CPUs within a CCX into hyperthread pairs using greedy matching
+/// on high-interference pairs from k-means clustering.
+fn match_hyperthread_pairs(
+    cpus: &BTreeSet<u32>,
+    slowdowns: &Option<Vec<f64>>,
+    cpu_index_map: &std::collections::HashMap<u32, usize>,
+    n: usize,
+) -> Vec<BTreeSet<u32>> {
+    let (high_interference, _low_interference) =
+        kmeans_hyperthread_clustering(cpus, slowdowns, cpu_index_map, n);
+
+    if high_interference.is_empty() {
+        return cpus.iter().map(|&cpu| {
+            let mut set = BTreeSet::new();
+            set.insert(cpu);
+            set
+        }).collect();
+    }
+
+    let mut matched: BTreeSet<u32> = BTreeSet::new();
+    let mut pairs: Vec<BTreeSet<u32>> = Vec::new();
+
+    // Greedy matching: pair highest interference first.
+    for (cpu_a, cpu_b, _slowdown) in high_interference.iter().rev() {
+        if !matched.contains(cpu_a) && !matched.contains(cpu_b) {
+            let mut pair = BTreeSet::new();
+            pair.insert(*cpu_a);
+            pair.insert(*cpu_b);
+            pairs.push(pair);
+            matched.insert(*cpu_a);
+            matched.insert(*cpu_b);
+        }
+    }
+
+    // Remaining CPUs become solo cores.
+    for &cpu in cpus {
+        if !matched.contains(&cpu) {
+            let mut solo = BTreeSet::new();
+            solo.insert(cpu);
+            pairs.push(solo);
         }
     }
 
     pairs
 }
 
-/// Build a System topology from the clustered hierarchy.
+/// Build final System topology from hierarchical structure, filtering out ghost CPUs.
+///
+/// Input structure: packages -> CCXs -> cores (physical cores with logical cores).
+/// All cores, CCXs, and their contents are sorted by CPU ID.
 fn build_topology(packages: Vec<Vec<Vec<BTreeSet<u32>>>>) -> System {
-    let build_physical_core = |core_id: u32, cpu_ids: &BTreeSet<u32>| -> PhysicalCore {
-        let logical_cores: Vec<LogicalCore> = cpu_ids
+    let build_physical_core = |core_id: u32, cpu_ids: &BTreeSet<u32>| -> Option<PhysicalCore> {
+        let mut logical_cores: Vec<LogicalCore> = cpu_ids
             .iter()
-            .map(|&cpu_id| LogicalCore { id: cpu_id })
+            .copied()
+            .filter(|&id| !is_ghost_cpu(id))
+            .map(|cpu_id| LogicalCore { id: cpu_id })
             .collect();
 
-        PhysicalCore {
+        if logical_cores.is_empty() {
+            return None;
+        }
+
+        logical_cores.sort_by_key(|lc| lc.id);
+
+        Some(PhysicalCore {
             id: core_id,
             logical_cores,
-        }
+        })
     };
 
     let mut system_packages: Vec<Package> = Vec::new();
 
-    for (pkg_idx, pkg_complexes) in packages.iter().enumerate() {
-        let mut pkg_cores_by_complex: Vec<CoreComplex> = Vec::new();
+    for (pkg_idx, pkg_ccxs) in packages.iter().enumerate() {
+        let mut complexes: Vec<CoreComplex> = Vec::new();
 
-        for (cx_idx, cx_cores) in pkg_complexes.iter().enumerate() {
+        for (cx_idx, ccx_cores) in pkg_ccxs.iter().enumerate() {
             let mut cores: Vec<PhysicalCore> = Vec::new();
 
-            for (core_idx, core_cpus) in cx_cores.iter().enumerate() {
+            for (core_idx, core_cpus) in ccx_cores.iter().enumerate() {
                 let core_id = (pkg_idx * 1000 + cx_idx * 100 + core_idx) as u32;
-                cores.push(build_physical_core(core_id, core_cpus));
+                if let Some(core) = build_physical_core(core_id, core_cpus) {
+                    cores.push(core);
+                }
             }
 
-            pkg_cores_by_complex.push(CoreComplex {
+            if cores.is_empty() {
+                continue;
+            }
+
+            cores.sort_by_key(|core| core.logical_cores.first().map(|lc| lc.id).unwrap_or(u32::MAX));
+
+            complexes.push(CoreComplex {
                 id: cx_idx as u32,
                 cores,
             });
         }
 
+        if complexes.is_empty() {
+            continue;
+        }
+
+        complexes.sort_by_key(|cx| {
+            cx.cores
+                .first()
+                .and_then(|core| core.logical_cores.first())
+                .map(|lc| lc.id)
+                .unwrap_or(u32::MAX)
+        });
+
         let die = Die {
             id: 0,
-            complexes: pkg_cores_by_complex,
+            complexes,
         };
 
         let numa_node = NumaNode {
@@ -408,81 +554,128 @@ fn build_topology(packages: Vec<Vec<Vec<BTreeSet<u32>>>>) -> System {
     }
 }
 
-/// Solve for a topology that best matches the observed distances.
+/// Solve for system topology from probe data.
 ///
-/// Builds the hierarchy bottom-up using statistical significance testing:
-/// 1. Detect hyperthread pairs (physical cores)
-/// 2. Cluster physical cores into CCXs
-/// 3. Cluster CCXs into packages
+/// Algorithm:
+/// 1. Partition CPUs into CCXs by distance threshold (largest gap in distribution).
+/// 2. Normalize all CCXs to same power-of-two size with ghost CPUs.
+/// 3. Within each CCX, k-means cluster into hyperthread pairs by interference.
+/// 4. Validate pairing success (≥75% paired) - if failed, disable hyperthreading.
+/// 5. Detect stranding pattern (most common stride across pairs).
+/// 6. Apply pattern to re-pair all CPUs consistently.
 ///
-/// # Arguments
-/// * `distances` - Observed pairwise distances between logical cores
-/// * `config` - Solver configuration
-///
-/// # Returns
-/// A new System topology that reflects the observed relationships.
+/// Returns a System with one package containing one die with multiple CCXs.
 pub fn solve(
-    distances: &DistanceMatrix,
+    probe_data: &ProbeData,
     config: &SolverConfig,
 ) -> Result<System> {
+    let distances_vec = probe_data.cache_distances.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No cache distance data available"))?;
+
+    let distances = DistanceMatrix {
+        cpu_ids: probe_data.cpu_ids.clone(),
+        distances: distances_vec.clone(),
+    };
+
     let cpu_ids = &distances.cpu_ids;
+    let n = cpu_ids.len();
 
     if cpu_ids.is_empty() {
         return Ok(System::default());
     }
 
-    // Step 1: Detect hyperthread pairs (physical cores).
-    let physical_cores = detect_hyperthread_pairs(distances, config);
+    // Step 1: Partition into CCXs based on distance threshold.
+    let threshold = find_distance_threshold(&distances);
+    eprintln!("Distance threshold for CCX clustering: {:.3}", threshold);
 
-    if physical_cores.len() <= 1 {
-        let packages = vec![vec![physical_cores]];
-        return Ok(build_topology(packages));
+    let mut ccx_groups = cluster_into_ccxs(&distances, threshold);
+    eprintln!("Found {} CCX groups", ccx_groups.len());
+
+    for (i, ccx) in ccx_groups.iter().enumerate() {
+        eprintln!("  CCX {}: {} CPUs", i, ccx.len());
     }
 
-    // Step 2: Cluster physical cores into CCXs using statistical significance.
-    let ccx_clusters = cluster_with_significance(&physical_cores, distances, config);
+    let total_real_cpus = cpu_ids.len();
 
-    if ccx_clusters.len() <= 1 {
-        let packages = vec![ccx_clusters];
-        return Ok(build_topology(packages));
+    // Step 2: Normalize CCX sizes to power-of-two with ghost cores.
+    normalize_ccx_sizes(&mut ccx_groups);
+
+    // Step 3: Match hyperthread pairs within each CCX.
+    let cpu_index_map: std::collections::HashMap<u32, usize> =
+        cpu_ids.iter().enumerate().map(|(i, &cpu)| (cpu, i)).collect();
+
+    let mut ccx_with_cores: Vec<Vec<BTreeSet<u32>>> = Vec::new();
+    let mut ht_enabled = false;
+
+    if config.has_hyperthreading() && probe_data.has_hyperthread_data() {
+        eprintln!("Attempting hyperthread pairing within CCXs...");
+
+        for ccx_cpus in &ccx_groups {
+            let pairs = match_hyperthread_pairs(
+                ccx_cpus,
+                &probe_data.hyperthread_slowdowns,
+                &cpu_index_map,
+                n,
+            );
+            ccx_with_cores.push(pairs);
+        }
+
+        // Step 4: Validate hyperthread pairing success.
+        if is_hyperthread_pairing_successful(&ccx_with_cores, total_real_cpus) {
+            eprintln!("Hyperthread pairing successful - HT enabled");
+            ht_enabled = true;
+        } else {
+            eprintln!("Hyperthread pairing failed - disabling HT, treating all CPUs as solo cores");
+            ccx_with_cores.clear();
+        }
     }
 
-    // Step 3: Cluster CCXs into packages.
-    // Convert each CCX to a single set of CPUs for distance comparison.
-    let ccx_as_sets: Vec<BTreeSet<u32>> = ccx_clusters
-        .iter()
-        .map(|ccx| ccx.iter().flat_map(|core| core.iter().copied()).collect())
-        .collect();
+    if !ht_enabled {
+        eprintln!("Treating each CPU as a solo core");
 
-    let package_clusters = cluster_with_significance(&ccx_as_sets, distances, config);
+        for ccx_cpus in &ccx_groups {
+            let cores: Vec<BTreeSet<u32>> = ccx_cpus.iter().map(|&cpu| {
+                let mut set = BTreeSet::new();
+                set.insert(cpu);
+                set
+            }).collect();
+            ccx_with_cores.push(cores);
+        }
+    }
 
-    // Map package clusters back to the full CCX structure.
-    let packages: Vec<Vec<Vec<BTreeSet<u32>>>> = package_clusters
-        .iter()
-        .map(|pkg_ccx_sets| {
-            pkg_ccx_sets
-                .iter()
-                .filter_map(|ccx_set| {
-                    ccx_clusters.iter().find(|ccx| {
-                        let ccx_flat: BTreeSet<u32> =
-                            ccx.iter().flat_map(|c| c.iter().copied()).collect();
-                        &ccx_flat == ccx_set
-                    })
-                })
-                .cloned()
-                .collect()
-        })
-        .collect();
+    // Step 5: Detect stranding pattern (only if HT is enabled).
+    if ht_enabled {
+        if let Some(stride) = detect_stranding_pattern(&ccx_with_cores) {
+            eprintln!("Detected stranding pattern: stride = {}", stride);
+
+            // Step 6: Apply pattern to re-pair all CCXs consistently.
+            apply_stranding_pattern(
+                &mut ccx_with_cores,
+                stride,
+                &probe_data.hyperthread_slowdowns,
+                &cpu_index_map,
+                n,
+            );
+            eprintln!("Applied stranding pattern to all CCXs");
+        } else {
+            eprintln!("No consistent stranding pattern detected");
+        }
+    }
+
+    let packages = vec![ccx_with_cores];
 
     Ok(build_topology(packages))
 }
 
-/// Compute the expected distance between two CPUs based on the topology.
+/// Compute expected distance between two CPUs based on topology hierarchy.
+///
+/// Used for calculating divergence between observed and expected distances.
 pub fn topology_distance(system: &System, cpu_a: u32, cpu_b: u32) -> f64 {
     if cpu_a == cpu_b {
         return 0.0;
     }
 
+    // Same physical core (hyperthreads).
     for core in system.iter_physical_cores() {
         let ids: Vec<u32> = core.logical_cores.iter().map(|lc| lc.id).collect();
         if ids.contains(&cpu_a) && ids.contains(&cpu_b) {
@@ -490,6 +683,7 @@ pub fn topology_distance(system: &System, cpu_a: u32, cpu_b: u32) -> f64 {
         }
     }
 
+    // Same CCX.
     for complex in system.iter_complexes() {
         let ids = complex.logical_core_ids();
         if ids.contains(&cpu_a) && ids.contains(&cpu_b) {
@@ -497,6 +691,7 @@ pub fn topology_distance(system: &System, cpu_a: u32, cpu_b: u32) -> f64 {
         }
     }
 
+    // Same die.
     for die in system.iter_dies() {
         let ids = die.logical_core_ids();
         if ids.contains(&cpu_a) && ids.contains(&cpu_b) {
@@ -504,6 +699,7 @@ pub fn topology_distance(system: &System, cpu_a: u32, cpu_b: u32) -> f64 {
         }
     }
 
+    // Same NUMA node.
     for node in system.iter_numa_nodes() {
         let ids = node.logical_core_ids();
         if ids.contains(&cpu_a) && ids.contains(&cpu_b) {
@@ -511,6 +707,7 @@ pub fn topology_distance(system: &System, cpu_a: u32, cpu_b: u32) -> f64 {
         }
     }
 
+    // Same package.
     for pkg in system.iter_packages() {
         let ids = pkg.logical_core_ids();
         if ids.contains(&cpu_a) && ids.contains(&cpu_b) {
@@ -521,7 +718,7 @@ pub fn topology_distance(system: &System, cpu_a: u32, cpu_b: u32) -> f64 {
     1.0
 }
 
-/// Calculate the total divergence between observed and expected distances.
+/// Calculate total squared divergence between observed and expected distances.
 pub fn calculate_divergence(system: &System, observed: &DistanceMatrix) -> f64 {
     let mut total = 0.0;
     let n = observed.cpu_ids.len();
@@ -557,39 +754,5 @@ mod tests {
         assert_eq!(matrix.get(0, 1), Some(0.1));
         assert_eq!(matrix.get(1, 0), Some(0.1));
         assert_eq!(matrix.get(2, 3), Some(0.1));
-    }
-
-    #[test]
-    fn test_welch_t_test() {
-        // Clearly different distributions.
-        let a = vec![0.1, 0.12, 0.11, 0.09, 0.1];
-        let b = vec![0.5, 0.52, 0.48, 0.51, 0.49];
-
-        assert!(is_significantly_less(&a, &b, 0.99));
-        assert!(!is_significantly_less(&b, &a, 0.99));
-    }
-
-    #[test]
-    fn test_detect_hyperthread_pairs() {
-        let mut matrix = DistanceMatrix::new(vec![0, 1, 2, 3]);
-        matrix.set(0, 1, 0.05);
-        matrix.set(2, 3, 0.05);
-        matrix.set(0, 2, 0.5);
-        matrix.set(0, 3, 0.5);
-        matrix.set(1, 2, 0.5);
-        matrix.set(1, 3, 0.5);
-
-        let config = SolverConfig {
-            threads_per_core: 2,
-            ..Default::default()
-        };
-
-        let pairs = detect_hyperthread_pairs(&matrix, &config);
-        assert_eq!(pairs.len(), 2);
-
-        let pair_01 = pairs.iter().any(|p| p.contains(&0) && p.contains(&1));
-        let pair_23 = pairs.iter().any(|p| p.contains(&2) && p.contains(&3));
-        assert!(pair_01);
-        assert!(pair_23);
     }
 }
